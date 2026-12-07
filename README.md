@@ -1,5 +1,7 @@
 # lean4-sql-rewrite-guard
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24948711.svg)](https://doi.org/10.5281/zenodo.24948711)
+
 Machine-checked Lean 4 proofs paired with an executable SQLite schema gate showing when an LLM SQL rewrite breaks under three-valued logic and when a database schema makes it provably safe.
 
 ## What is proved in `SqlRewriteGuard.lean` (zero `sorry`)
