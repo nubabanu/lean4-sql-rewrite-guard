@@ -102,9 +102,10 @@ theorem neq_iff_not_eq_some (x y : Int) :
   If the table column satisfies `NOT NULL` (`AllNotNull t`), then for every non-null integer `x`
   under `sqlEq` integer equality, `WHERE x NOT IN (SELECT y FROM t)` and
   `WHERE NOT EXISTS (SELECT 1 FROM t WHERE y = x)` are provably equivalent.
-  For SQLite `TEXT` columns, `y = x` inherits the collation of `y` while `x NOT IN (...)`
-  inherits the collation of `x`, so the executable schema gate in `verify_sql_guard.py`
-  additionally requires matching column collations before permitting the rewrite.
+  This proof is only for non-null `Int` values. It does not cover SQLite `TEXT`
+  or any other affinity, because `y = x` and `x NOT IN (...)` can inherit different
+  collations. `verify_sql_guard.py` permits the rewrite only for non-null integer
+  columns and fails closed on `TEXT` and every other non-integer affinity.
 -/
 theorem not_in_rewrite_sound_when_not_null (x : Int) (t : List (Option Int)) (hnn : AllNotNull t) :
     wherePasses (sqlNotIn (some x) t) = sqlNotExists (some x) t := by
