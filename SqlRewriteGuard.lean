@@ -105,7 +105,8 @@ theorem neq_iff_not_eq_some (x y : Int) :
   This proof is only for non-null `Int` values. It does not cover SQLite `TEXT`
   or any other affinity, because `y = x` and `x NOT IN (...)` can inherit different
   collations. `verify_sql_guard.py` permits the rewrite only for non-null integer
-  columns and fails closed on `TEXT` and every other non-integer affinity.
+  columns in `STRICT` tables and fails closed on non-`STRICT` tables, `TEXT`, and
+  every other non-integer affinity.
 -/
 theorem not_in_rewrite_sound_when_not_null (x : Int) (t : List (Option Int)) (hnn : AllNotNull t) :
     wherePasses (sqlNotIn (some x) t) = sqlNotExists (some x) t := by
