@@ -7,6 +7,8 @@ Demonstrates:
    (matches Theorem 2: `not_in_rewrite_sound_when_not_null`).
 3. A minimal schema gate that inspects `PRAGMA table_info(...)` and blocks the rewrite
    unless `notnull == 1` on both columns.
+4. Rejection of the `OR true` cross-tenant leak in `or_injection_breaks_naive_where`
+   (session tenant 1, row 101 of tenant 2). The conjunction does not return that row.
 """
 
 from __future__ import annotations
@@ -19,6 +21,48 @@ from dataclasses import dataclass
 class GateDecision:
     allowed: bool
     reason: str
+
+
+@dataclass(frozen=True)
+class TenantRow:
+    row_id: int
+    tenant_id: int
+    payload: int
+
+
+def rls_conjunction(
+    session_tenant: int,
+    rows: list[TenantRow],
+    query_pred,
+) -> list[TenantRow]:
+    """Rows kept by `rlsCheck && queryPred` (Lean theorem `rls_tenant_isolation_sound`)."""
+    return [row for row in rows if row.tenant_id == session_tenant and query_pred(row)]
+
+
+def reject_or_injection(
+    session_tenant: int,
+    rows: list[TenantRow],
+    query_pred,
+) -> GateDecision:
+    """Refuse a disjunction that returns another tenant.
+
+    The counterexample in `or_injection_breaks_naive_where` is session tenant 1
+    and row `(rowId := 101, tenantId := 2, payload := 42)` with predicate `true`.
+    `rlsCheck || true` keeps that row. The conjunction does not.
+    """
+    leaked = [
+        row
+        for row in rows
+        if row.tenant_id == session_tenant or query_pred(row)
+    ]
+    foreign = [row for row in leaked if row.tenant_id != session_tenant]
+    if foreign:
+        shown = ", ".join(str(row.row_id) for row in foreign)
+        return GateDecision(
+            False,
+            "Blocked: disjunction returns cross-tenant row(s) " + shown + ".",
+        )
+    return GateDecision(True, "Disjunction returned no cross-tenant row.")
 
 
 def schema_allows_not_in_to_not_exists(
@@ -84,6 +128,22 @@ def run_demo() -> dict[str, object]:
 
     assert not_in_strict == not_exists_strict == [(1,), (3,)]
     assert gate_strict.allowed
+
+    # Theorem 4 counterexample: session tenant 1, row belonging to tenant 2.
+    leak_rows = [TenantRow(101, 2, 42)]
+    or_gate = reject_or_injection(1, leak_rows, lambda _row: True)
+    assert not or_gate.allowed
+    assert rls_conjunction(1, leak_rows, lambda _row: True) == []
+    conn.execute("CREATE TABLE docs (row_id INT, tenant_id INT, payload INT)")
+    conn.execute("INSERT INTO docs VALUES (101, 2, 42)")
+    conj = conn.execute(
+        "SELECT row_id FROM docs WHERE tenant_id = 1 AND 1 = 1"
+    ).fetchall()
+    disj = conn.execute(
+        "SELECT row_id FROM docs WHERE tenant_id = 1 OR 1 = 1"
+    ).fetchall()
+    assert conj == []
+    assert disj == [(101,)]
 
     return {
         "nullable_not_in": not_in_nullable,
