@@ -3,11 +3,12 @@
 Demonstrates:
 1. Unsound LLM query rewrite (`NOT IN` -> `NOT EXISTS`) when a column is nullable
    (matches Theorem 1: `not_in_rewrite_unsound`).
-2. Schema-gated soundness when `NOT NULL` is enforced on the column
+2. Schema-gated soundness when `NOT NULL` is enforced on an integer column
    (matches Theorem 2: `not_in_rewrite_sound_when_not_null`).
 3. A minimal schema gate that inspects `pragma_table_info(?)` and `EXPLAIN`
-   collation metadata, blocking the rewrite unless `notnull == 1` on both
-   columns and their collations match.
+   collation metadata. The rewrite is allowed only when both columns are
+   NOT NULL integers with the same collation. TEXT and every other
+   non-integer affinity fail closed: Theorem 2 does not cover them.
 4. Rejection of the `OR true` cross-tenant leak in `or_injection_breaks_naive_where`
    (session tenant 1, row 101 of tenant 2). The conjunction does not return that row.
 5. Rejection of the collation-mismatch cross-tenant leak (`COLLATE NOCASE` vs
@@ -90,6 +91,32 @@ def _notnull_flag(conn: sqlite3.Connection, table: str, col: str) -> int | None:
     return None
 
 
+def _declared_type(conn: sqlite3.Connection, table: str, col: str) -> str | None:
+    _validate_identifiers(table, col)
+    rows = conn.execute(
+        "SELECT name, type FROM pragma_table_info(?)", (table,)
+    ).fetchall()
+    target = col.lower()
+    for name, declared in rows:
+        if str(name).lower() == target:
+            return "" if declared is None else str(declared)
+    return None
+
+
+def _sqlite_affinity(declared: str) -> str:
+    """SQLite column affinity. Only INTEGER is covered by the proved rewrite."""
+    upper = declared.upper()
+    if "INT" in upper:
+        return "INTEGER"
+    if "CHAR" in upper or "CLOB" in upper or "TEXT" in upper:
+        return "TEXT"
+    if declared.strip() == "" or "BLOB" in upper:
+        return "BLOB"
+    if "REAL" in upper or "FLOA" in upper or "DOUB" in upper:
+        return "REAL"
+    return "NUMERIC"
+
+
 def _column_collation(conn: sqlite3.Connection, table: str, col: str) -> str | None:
     _validate_identifiers(table, col)
     try:
@@ -117,7 +144,11 @@ def schema_allows_not_in_to_not_exists(
     inner_table: str,
     inner_col: str,
 ) -> GateDecision:
-    """Permit `NOT IN -> NOT EXISTS` only when both columns are NOT NULL and share a collation."""
+    """Permit `NOT IN -> NOT EXISTS` only for NOT NULL integers that share a collation.
+
+    Theorem `not_in_rewrite_sound_when_not_null` is an integer proof. TEXT and
+    any other affinity are not allowed, even when their collations match.
+    """
     for table, col in ((outer_table, outer_col), (inner_table, inner_col)):
         flag = _notnull_flag(conn, table, col)
         if flag is None:
@@ -141,9 +172,21 @@ def schema_allows_not_in_to_not_exists(
             f"{inner_table}.{inner_col} is {inner_collation}); "
             "NOT IN -> NOT EXISTS changes comparison collation.",
         )
+    for table, col in ((outer_table, outer_col), (inner_table, inner_col)):
+        declared = _declared_type(conn, table, col)
+        affinity = None if declared is None else _sqlite_affinity(declared)
+        if affinity != "INTEGER":
+            shown = "unresolved" if affinity is None else affinity
+            return GateDecision(
+                False,
+                "Blocked: the proved rewrite is for non-null integers "
+                f"({table}.{col} has {shown} affinity).",
+            )
     return GateDecision(
         True,
-        f"Allowed: schema guarantees NOT NULL on both columns with matching {outer_collation} collation (Theorem 2).",
+        "Allowed: schema guarantees NOT NULL integers on both columns "
+        f"with matching {outer_collation} collation "
+        "(Theorem 2: not_in_rewrite_sound_when_not_null).",
     )
 
 
@@ -189,6 +232,7 @@ def run_demo() -> dict[str, object]:
 
     assert not_in_strict == not_exists_strict == [(1,), (3,)]
     assert gate_strict.allowed
+    assert "not_in_rewrite_sound_when_not_null" in gate_strict.reason
 
     # Theorem 4 counterexample: session tenant 1, row belonging to tenant 2.
     leak_rows = [TenantRow(101, 2, 42)]
@@ -258,12 +302,16 @@ def run_demo() -> dict[str, object]:
         conn, "docs_nocase", "name", "denylist_nocase", "name"
     )
     assert not_in_nocase_match == not_exists_nocase_match == [(1, 1, "alice")]
-    assert gate_collation_match.allowed
+    assert not gate_collation_match.allowed
+    assert "proved rewrite is for non-null integers" in gate_collation_match.reason
+    assert "Theorem 2" not in gate_collation_match.reason
 
     # Case-insensitive column lookup and identifier validation.
-    assert schema_allows_not_in_to_not_exists(
+    matched_text = schema_allows_not_in_to_not_exists(
         conn, "docs_nocase", "NAME", "denylist_nocase", "NAME"
-    ).allowed
+    )
+    assert not matched_text.allowed
+    assert "proved rewrite is for non-null integers" in matched_text.reason
     assert not schema_allows_not_in_to_not_exists(
         conn, "docs_nocase", "NAME", "denylist", "NAME"
     ).allowed
@@ -288,6 +336,14 @@ def run_demo() -> dict[str, object]:
     )
     assert not gate_unresolvable.allowed
     assert "collation" in gate_unresolvable.reason.lower()
+
+    # REAL is not the integer theorem, even when the column is NOT NULL.
+    conn.execute("CREATE TABLE magnitudes (y REAL NOT NULL)")
+    gate_real = schema_allows_not_in_to_not_exists(
+        conn, "candidates", "x", "magnitudes", "y"
+    )
+    assert not gate_real.allowed
+    assert "proved rewrite is for non-null integers" in gate_real.reason
 
     return {
         "nullable_not_in": not_in_nullable,
