@@ -27,11 +27,18 @@ macOS or Linux:
 curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh
 ```
 
-The proof check and the SQLite gate:
+The proof check and the SQLite gate on Windows:
 
 ```powershell
 lean SqlRewriteGuard.lean
 python verify_sql_guard.py
+```
+
+On macOS or Linux:
+
+```sh
+lean SqlRewriteGuard.lean
+python3 verify_sql_guard.py
 ```
 
 `verify_sql_guard.py` uses the Python standard library only. On Windows, elan can print a warning about canonicalizing the toolchain path when the user folder name contains a space. The check still runs.
