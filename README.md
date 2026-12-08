@@ -13,7 +13,32 @@ Machine-checked Lean 4 proofs paired with an executable SQLite schema gate showi
 
 ## Run locally
 
+Install [elan](https://github.com/leanprover/elan), then open this directory. `lean-toolchain` pins Lean 4.36.0, which is the toolchain these proofs were checked with.
+
+Windows, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/leanprover/elan/master/elan-init.ps1 | iex
+```
+
+macOS or Linux:
+
+```sh
+curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh
+```
+
+The proof check and the SQLite gate on Windows:
+
 ```powershell
 lean SqlRewriteGuard.lean
-uv run python verify_sql_guard.py
+python verify_sql_guard.py
 ```
+
+On macOS or Linux:
+
+```sh
+lean SqlRewriteGuard.lean
+python3 verify_sql_guard.py
+```
+
+`verify_sql_guard.py` uses the Python standard library only. On Windows, elan can print a warning about canonicalizing the toolchain path when the user folder name contains a space. The check still runs.
