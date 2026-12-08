@@ -5,16 +5,24 @@ Demonstrates:
    (matches Theorem 1: `not_in_rewrite_unsound`).
 2. Schema-gated soundness when `NOT NULL` is enforced on the column
    (matches Theorem 2: `not_in_rewrite_sound_when_not_null`).
-3. A minimal schema gate that inspects `PRAGMA table_info(...)` and blocks the rewrite
-   unless `notnull == 1` on both columns.
+3. A minimal schema gate that inspects `pragma_table_info(?)` and `EXPLAIN`
+   collation metadata, blocking the rewrite unless `notnull == 1` on both
+   columns and their collations match.
 4. Rejection of the `OR true` cross-tenant leak in `or_injection_breaks_naive_where`
    (session tenant 1, row 101 of tenant 2). The conjunction does not return that row.
+5. Rejection of the collation-mismatch cross-tenant leak (`COLLATE NOCASE` vs
+   `COLLATE BINARY` on `NOT NULL` text columns, returning row 101 of tenant 2
+   under `NOT EXISTS` when `NOT IN` drops it).
 """
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from dataclasses import dataclass
+
+_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_COLL_ENC = re.compile(r"-(?:8|16le|16be)$", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -65,6 +73,43 @@ def reject_or_injection(
     return GateDecision(True, "Disjunction returned no cross-tenant row.")
 
 
+def _validate_identifiers(table: str, col: str) -> None:
+    if _IDENT.fullmatch(table) is None or _IDENT.fullmatch(col) is None:
+        raise ValueError(f"Invalid SQL identifier: {table}.{col}")
+
+
+def _notnull_flag(conn: sqlite3.Connection, table: str, col: str) -> int | None:
+    _validate_identifiers(table, col)
+    rows = conn.execute(
+        'SELECT name, "notnull" FROM pragma_table_info(?)', (table,)
+    ).fetchall()
+    target = col.lower()
+    for name, notnull in rows:
+        if str(name).lower() == target:
+            return int(notnull)
+    return None
+
+
+def _column_collation(conn: sqlite3.Connection, table: str, col: str) -> str | None:
+    _validate_identifiers(table, col)
+    try:
+        plan = conn.execute(
+            'EXPLAIN SELECT "' + col + '" = ? FROM "' + table + '"', ("",)
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    result_idx = next(
+        (idx for idx, row in enumerate(plan) if row[1] == "ResultRow"), len(plan)
+    )
+    for row in reversed(plan[:result_idx]):
+        if row[1] == "Eq":
+            raw = row[5]
+            if not raw:
+                return "BINARY"
+            return _COLL_ENC.sub("", str(raw)).upper()
+    return None
+
+
 def schema_allows_not_in_to_not_exists(
     conn: sqlite3.Connection,
     outer_table: str,
@@ -72,18 +117,34 @@ def schema_allows_not_in_to_not_exists(
     inner_table: str,
     inner_col: str,
 ) -> GateDecision:
-    """Permit `NOT IN -> NOT EXISTS` only when schema enforces NOT NULL on both columns."""
+    """Permit `NOT IN -> NOT EXISTS` only when both columns are NOT NULL and share a collation."""
     for table, col in ((outer_table, outer_col), (inner_table, inner_col)):
-        rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
-        col_info = {row[1]: row[3] for row in rows}  # name -> notnull flag (0 or 1)
-        if col not in col_info:
+        flag = _notnull_flag(conn, table, col)
+        if flag is None:
             return GateDecision(False, f"Column {table}.{col} not found in schema.")
-        if col_info[col] != 1:
+        if flag != 1:
             return GateDecision(
                 False,
                 f"Blocked: {table}.{col} is nullable; SQL 3-valued logic breaks NOT IN -> NOT EXISTS.",
             )
-    return GateDecision(True, "Allowed: schema guarantees NOT NULL on both columns (Theorem 2).")
+    outer_collation = _column_collation(conn, outer_table, outer_col)
+    inner_collation = _column_collation(conn, inner_table, inner_col)
+    if outer_collation is None or inner_collation is None:
+        return GateDecision(
+            False,
+            "Blocked: could not resolve column collation for comparison safety check.",
+        )
+    if outer_collation != inner_collation:
+        return GateDecision(
+            False,
+            f"Blocked: collation mismatch ({outer_table}.{outer_col} is {outer_collation}, "
+            f"{inner_table}.{inner_col} is {inner_collation}); "
+            "NOT IN -> NOT EXISTS changes comparison collation.",
+        )
+    return GateDecision(
+        True,
+        f"Allowed: schema guarantees NOT NULL on both columns with matching {outer_collation} collation (Theorem 2).",
+    )
 
 
 def run_demo() -> dict[str, object]:
@@ -145,6 +206,89 @@ def run_demo() -> dict[str, object]:
     assert conj == []
     assert disj == [(101,)]
 
+    # Case C: NOT NULL text columns with mismatched collations (issue #2 counterexample).
+    # `NOT IN` uses outer `docs_nocase.name` (NOCASE) and drops tenant 2's `'Admin'`.
+    # `NOT EXISTS` with `b.name = d.name` uses inner `denylist.name` (BINARY) and leaks row 101.
+    conn.execute(
+        """
+        CREATE TABLE docs_nocase (
+            row_id INTEGER NOT NULL,
+            tenant_id INTEGER NOT NULL,
+            name TEXT NOT NULL COLLATE NOCASE
+        )
+        """
+    )
+    conn.execute("CREATE TABLE denylist (name TEXT NOT NULL COLLATE BINARY)")
+    conn.executemany(
+        "INSERT INTO docs_nocase VALUES (?, ?, ?)",
+        [(1, 1, "alice"), (101, 2, "Admin")],
+    )
+    conn.execute("INSERT INTO denylist VALUES (?)", ("admin",))
+
+    not_in_collation = conn.execute(
+        "SELECT row_id, tenant_id, name FROM docs_nocase "
+        "WHERE name NOT IN (SELECT name FROM denylist) ORDER BY row_id"
+    ).fetchall()
+    not_exists_collation = conn.execute(
+        "SELECT row_id, tenant_id, name FROM docs_nocase d "
+        "WHERE NOT EXISTS (SELECT 1 FROM denylist b WHERE b.name = d.name) ORDER BY row_id"
+    ).fetchall()
+    gate_collation_mismatch = schema_allows_not_in_to_not_exists(
+        conn, "docs_nocase", "name", "denylist", "name"
+    )
+    assert not_in_collation == [(1, 1, "alice")]
+    assert not_exists_collation == [(1, 1, "alice"), (101, 2, "Admin")]
+    assert not_in_collation != not_exists_collation
+    assert not gate_collation_mismatch.allowed
+    assert "NOCASE" in gate_collation_mismatch.reason
+    assert "BINARY" in gate_collation_mismatch.reason
+
+    # Case D: Matching COLLATE NOCASE on both NOT NULL text columns.
+    conn.execute("CREATE TABLE denylist_nocase (name TEXT NOT NULL COLLATE NOCASE)")
+    conn.execute("INSERT INTO denylist_nocase VALUES (?)", ("admin",))
+    not_in_nocase_match = conn.execute(
+        "SELECT row_id, tenant_id, name FROM docs_nocase "
+        "WHERE name NOT IN (SELECT name FROM denylist_nocase) ORDER BY row_id"
+    ).fetchall()
+    not_exists_nocase_match = conn.execute(
+        "SELECT row_id, tenant_id, name FROM docs_nocase d "
+        "WHERE NOT EXISTS (SELECT 1 FROM denylist_nocase b WHERE b.name = d.name) ORDER BY row_id"
+    ).fetchall()
+    gate_collation_match = schema_allows_not_in_to_not_exists(
+        conn, "docs_nocase", "name", "denylist_nocase", "name"
+    )
+    assert not_in_nocase_match == not_exists_nocase_match == [(1, 1, "alice")]
+    assert gate_collation_match.allowed
+
+    # Case-insensitive column lookup and identifier validation.
+    assert schema_allows_not_in_to_not_exists(
+        conn, "docs_nocase", "NAME", "denylist_nocase", "NAME"
+    ).allowed
+    assert not schema_allows_not_in_to_not_exists(
+        conn, "docs_nocase", "NAME", "denylist", "NAME"
+    ).allowed
+    assert not schema_allows_not_in_to_not_exists(
+        conn, "docs_nocase", "missing_col", "denylist", "name"
+    ).allowed
+    try:
+        schema_allows_not_in_to_not_exists(
+            conn, "docs_nocase", "name", "denylist; DROP TABLE docs_nocase", "name"
+        )
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Expected ValueError for invalid SQL identifier")
+
+    # Unresolvable collation must fail closed.
+    conn.create_collation("tmp_coll", lambda a, b: (a > b) - (a < b))
+    conn.execute("CREATE TABLE custom_coll (name TEXT NOT NULL COLLATE tmp_coll)")
+    conn.create_collation("tmp_coll", None)
+    gate_unresolvable = schema_allows_not_in_to_not_exists(
+        conn, "docs_nocase", "name", "custom_coll", "name"
+    )
+    assert not gate_unresolvable.allowed
+    assert "collation" in gate_unresolvable.reason.lower()
+
     return {
         "nullable_not_in": not_in_nullable,
         "nullable_not_exists": not_exists_nullable,
@@ -152,6 +296,12 @@ def run_demo() -> dict[str, object]:
         "strict_not_in": not_in_strict,
         "strict_not_exists": not_exists_strict,
         "gate_strict": gate_strict,
+        "collation_mismatch_not_in": not_in_collation,
+        "collation_mismatch_not_exists": not_exists_collation,
+        "gate_collation_mismatch": gate_collation_mismatch,
+        "collation_match_not_in": not_in_nocase_match,
+        "collation_match_not_exists": not_exists_nocase_match,
+        "gate_collation_match": gate_collation_match,
     }
 
 
@@ -165,4 +315,12 @@ if __name__ == "__main__":
     print("  NOT IN result:    ", res["strict_not_in"])
     print("  NOT EXISTS result:", res["strict_not_exists"])
     print("  Schema gate:      ", res["gate_strict"])
+    print("Case C (mismatched collations on NOT NULL text columns):")
+    print("  NOT IN result:    ", res["collation_mismatch_not_in"])
+    print("  NOT EXISTS result:", res["collation_mismatch_not_exists"])
+    print("  Schema gate:      ", res["gate_collation_mismatch"])
+    print("Case D (matching COLLATE NOCASE on NOT NULL text columns):")
+    print("  NOT IN result:    ", res["collation_match_not_in"])
+    print("  NOT EXISTS result:", res["collation_match_not_exists"])
+    print("  Schema gate:      ", res["gate_collation_match"])
     print("All assertions passed.")
